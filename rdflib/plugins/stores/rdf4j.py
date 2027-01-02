@@ -173,7 +173,7 @@ class RDF4JStore(Store):
                 yield triple, iter([None])
 
     def contexts(
-        self, triple: Optional[_TripleType] = None
+        self, triple: Optional[_TriplePatternType] = None
     ) -> Generator[_ContextType, None, None]:
         if triple is None:
             for graph_name in self.repo.graph_names():
@@ -181,9 +181,9 @@ class RDF4JStore(Store):
         else:
             s, p, o = triple
             params = (
-                _node_to_sparql(s if s else Variable("s")),
-                _node_to_sparql(p if p else Variable("p")),
-                _node_to_sparql(o if o else Variable("o")),
+                _node_to_sparql(s if s is not None else Variable("s")),
+                _node_to_sparql(p if p is not None else Variable("p")),
+                _node_to_sparql(o if o is not None else Variable("o")),
             )
             query = (
                 "SELECT DISTINCT ?graph WHERE { GRAPH ?graph { %s %s %s } }" % params
