@@ -544,17 +544,11 @@ class SPARQLStore(SPARQLConnector, Store):
 
     # type error: Return type "Generator[Identifier, None, None]" of "contexts" incompatible with return type "Generator[Graph, None, None]" in supertype "Store"
     def contexts(  # type: ignore[override]
-        self, triple: _TripleType | None = None
+        self, triple: _TriplePatternType | None = None
     ) -> Generator[_ContextIdentifierType, None, None]:
         """
-        Iterates over results to `SELECT ?NAME { GRAPH ?NAME { ?s ?p ?o } }`
-        or `SELECT ?NAME { GRAPH ?NAME {} }` if triple is `None`.
-
-        Returns instances of this store with the SPARQL wrapper
-        object updated via addNamedGraph(?NAME).
-
-        This causes a named-graph-uri key / value  pair to be sent over
-        the protocol.
+        Yield each named graph identifier matching the triple pattern once.
+        If triple is None, list all named graphs.
 
         Please note that some SPARQL endpoints are not able to find empty named
         graphs.
@@ -568,7 +562,7 @@ class SPARQLStore(SPARQLConnector, Store):
                 nts(p if p is not None else Variable("p")),
                 nts(o if o is not None else Variable("o")),
             )
-            q = "SELECT ?name WHERE { GRAPH ?name { %s %s %s }}" % params
+            q = "SELECT DISTINCT ?name WHERE { GRAPH ?name { %s %s %s }}" % params
         else:
             q = "SELECT ?name WHERE { GRAPH ?name {} }"
 

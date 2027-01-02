@@ -180,6 +180,22 @@ EG = Namespace("https://example.com/")
         # Flags that fail to evaluate make the call an error: nothing is bound.
         (r'REGEX("A", "a", STR(1 / 0))', None),
         (r'REPLACE("A", "a", "Z", STR(1 / 0))', None),
+        # INF and NaN are already rounded (XPath F&O 4.4), an ill-typed number is
+        # an error.
+        *(
+            (
+                f'{function}("{value}"^^xsd:{datatype})',
+                Literal(value, datatype=XSD[datatype]),
+            )
+            for function in ("CEIL", "FLOOR", "ROUND")
+            for value in ("INF", "-INF", "NaN")
+            for datatype in ("double", "float")
+        ),
+        *(
+            (f'{function}("x"^^xsd:{datatype})', None)
+            for function in ("CEIL", "FLOOR", "ROUND")
+            for datatype in ("double", "integer")
+        ),
         (r'MD5("abc")', Literal("900150983cd24fb0d6963f7d28e17f72")),
         (r'SHA1("abc")', Literal("a9993e364706816aba3e25717850c26c9cd0d89d")),
         (
@@ -259,6 +275,31 @@ def test_strlang_ill_formed_tag_drops_row_in_filter(
     assert len(rows) == expected_row_count
 
 
+@pytest.mark.parametrize("function", ["CEIL", "FLOOR", "ROUND"])
+@pytest.mark.parametrize(
+    ["literal", "valid"],
+    [
+        (Literal(Decimal("Infinity")), False),
+        (Literal(Decimal("-Infinity")), False),
+        (Literal(Decimal("NaN")), False),
+        (Literal(float("inf"), datatype=XSD.decimal), False),
+        (Literal(float("nan"), datatype=XSD.integer), False),
+        (Literal(Decimal("NaN"), datatype=XSD.double), True),
+        (Literal(Decimal("Infinity"), datatype=XSD.float), False),
+        (Literal("1e400", datatype=XSD.double, normalize=False), True),
+    ],
+)
+def test_rounding_non_finite_bindings(
+    function: str, literal: Literal, valid: bool
+) -> None:
+    # Python bindings can bypass lexical checks and override the default datatype.
+    result = Graph().query(
+        f"SELECT ?value ({function}(?value) AS ?rounded) {{}}",
+        initBindings={"value": literal},
+    )
+    assert list(result) == [(literal, literal if valid else None)]
+
+
 @pytest.mark.parametrize(
     ["literal", "range", "expected_result"],
     [
@@ -276,3 +317,26 @@ def test_lang_range_check(
 ) -> None:
     actual_result = _lang_range_check(range, literal)
     assert expected_result == actual_result
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param('STRDT("bar"@en, xsd:string)', id="language-tagged"),
+        pytest.param("STRDT(42, xsd:string)", id="integer"),
+        pytest.param(
+            'STRDT("2010-06-21T11:28:01Z"^^xsd:dateTime, xsd:string)', id="datetime"
+        ),
+        pytest.param("STRDT(eg:IRI, xsd:string)", id="iri"),
+        pytest.param('STRDT("123", "xsd:integer")', id="datatype-not-an-iri"),
+    ],
+)
+def test_strdt_error_leaves_result_unbound(expression: str) -> None:
+    """STRDT takes a simple literal and an IRI; anything else is an error."""
+    graph = Graph()
+    query = f"""
+    PREFIX eg: <{EG}>
+    PREFIX xsd: <{XSD}>
+    SELECT ?x ?r WHERE {{ BIND(1 AS ?x) BIND({expression} AS ?r) }}
+    """
+    assert [tuple(row) for row in graph.query(query)] == [(Literal(1), None)]  # type: ignore[arg-type]

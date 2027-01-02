@@ -5,10 +5,10 @@ import inspect
 import itertools
 import logging
 import re
-import socket
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from io import BytesIO, StringIO
+from operator import attrgetter
 from pathlib import Path, PosixPath, PurePath
 from re import Pattern
 from typing import (
@@ -84,7 +84,7 @@ EGSCHEME = Namespace("example:")
 @pytest.mark.parametrize(
     ("node", "format", "expected_result"),
     [
-        (BNode(), "csv", re.compile(r"^_:.*$")),
+        pytest.param(BNode(), "csv", re.compile(r"^_:.*$"), id="bnode-csv"),
         (BNode("a"), "csv", "_:a"),
         (Literal("x11"), "csv", "x11"),
     ],
@@ -207,7 +207,7 @@ def make_select_result_serialize_parse_tests() -> Iterator[ParameterSet]:
 
 @pytest.mark.parametrize(
     ["test_args"],
-    list(make_select_result_serialize_parse_tests()),
+    sorted(make_select_result_serialize_parse_tests(), key=attrgetter("id")),
 )
 def test_select_result_serialize_parse(
     tmp_path: Path,
@@ -276,7 +276,7 @@ def make_select_result_parse_serialized_tests() -> Iterator[ParameterSet]:
 
 @pytest.mark.parametrize(
     ["test_args"],
-    list(make_select_result_parse_serialized_tests()),
+    sorted(make_select_result_parse_serialized_tests(), key=attrgetter("id")),
 )
 def test_select_result_parse_serialized(
     tmp_path: Path,
@@ -306,10 +306,10 @@ def test_select_result_parse_serialized(
 
 
 def make_test_serialize_to_strdest_tests() -> Iterator[ParameterSet]:
-    destination_types: set[DestinationType] = {
+    destination_types = (
         DestinationType.FILE_URI,
         DestinationType.STR_PATH,
-    }
+    )
     name_prefixes = [
         r"a_b-",
         r"a%b-",
@@ -387,8 +387,8 @@ def test_serialize_to_strdest(
         ("localhost",),
         ("127.0.0.1",),
         ("example.com",),
-        (socket.gethostname(),),
-        (socket.getfqdn(),),
+        ("host",),
+        ("host.example.org",),
     ],
 )
 def test_serialize_to_fileuri_with_authortiy(

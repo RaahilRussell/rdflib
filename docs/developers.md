@@ -56,6 +56,9 @@ In general, maintainers will only merge PRs if the following conditions are met:
   behaviour, or the PR should include tests. For more information about what is
   considered adequate testing see the [Tests section](#tests).
 
+* Changes that materially affect performance include a reproducible
+  [before-and-after comparison](#performance-comparisons).
+
 * Documentation that covers something that changed has been updated.
 
 * Type checks and unit tests that are part of our continuous integration workflow pass.
@@ -133,6 +136,20 @@ To run RDFLib's test suite with [pytest](https://docs.pytest.org/en/latest/):
 uv sync --group tests
 uv run pytest
 ```
+
+Local pytest runs are serial by default. To run the same test selection as
+core CI, use `uv run --extra rdf4j --extra graphdb --extra jelly pytest -n auto --dist=loadgroup`.
+The worker count follows the available CPUs. Use `-n 2` for two workers or
+omit `-n auto --dist=loadgroup` to reproduce a failure in one process.
+Grouping keeps tests that share a container on the same worker.
+
+Tests marked `testcontainer` require Docker. To run without Docker, use
+`uv run pytest -m "not testcontainer"`.
+
+The Fuseki tests build a shared image and start servers on dynamically
+assigned ports as needed. The dataset tests, SPARQL SERVICE tests and SPARQLStore example use
+an in-memory dataset. The ConjunctiveGraph tests use TDB2 with a union
+default graph. No local Java installation or running Fuseki server is required.
 
 By default, tests of `SPARQLStore` against remote public endpoints are skipped.
 To enable them, add the flag:
@@ -353,28 +370,152 @@ If you make a pull-request to RDFLib on GitHub, GitHub Actions will automaticall
 
 Please do *not* commit tests you know will fail, even if you're just pointing out a bug. If you commit such tests, flag them as expecting to fail.
 
+### Performance comparisons
+
+The advisory `Performance` workflow runs on pull requests to `main` that touch
+RDFLib, the benchmarks or their tests, the project dependencies or the
+workflow itself. It compares GitHub's test merge commit with its first parent,
+the revision of `main` used for that merge. Both run on one `blacksmith-4vcpu-ubuntu-2604`
+runner using Python 3.12. The runner label matches core validation. The
+workflow runs independently of `CI passed`. A manual run compares the selected
+revision with itself to measure noise.
+
+For a material performance change, include representative before-and-after
+results and a reproduction command in the PR. If the operation is worth
+tracking on every PR, add a small, repeatable benchmark alongside the change.
+Keep functional assertions in the test suite.
+
+#### Run a comparison
+
+Only use trusted checkouts, revisions and dependencies. From the repository
+root, compare two locally available commits with the current benchmark suite.
+
+```sh
+uv run --locked --group benchmark python -m benchmarks.compare origin/main HEAD
+```
+
+Commit library changes first. The command exports each revision's `rdflib/`
+directory and uses the same interpreter, locked dependencies and workloads
+for both. This isolates library changes, so a dependency-only change measures
+noise. To reproduce a PR comparison, use its test merge commit and compare
+`HEAD^1` with `HEAD`. A branch that has fallen behind `main` can otherwise
+include unrelated upstream changes in the comparison.
+
+#### How the runner pairs revisions
+
+The runner compares one workload area at a time. It finishes both revisions
+of an area before starting the next. Each step runs in a fresh Python
+process on the same machine. Read each round from left to right.
+
+| Round | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| Odd | Stores, base | Stores, candidate | Serializers, base | Serializers, candidate |
+| Even | Stores, candidate | Stores, base | Serializers, candidate | Serializers, base |
+
+Pairing by area brings equivalent measurements closer together and isolates
+each area's setup and memory use. It adds Python startup time and cannot
+eliminate runner noise. Running areas concurrently on one machine could make
+them compete for CPU and memory, so the workflow uses one sequential job.
+
+Each workload gets six pairs. Within each process, pyperf calibrates the loop
+count, warms up and collects five timed values. The runner compares the two
+medians in each pair and reports the median percentage change across pairs.
+Positive values mean the candidate took longer. A median slowdown of at least
+10% anywhere triggers two more rounds for **all** areas. The current two areas
+use 24 processes, or 32 with retries.
+
+Check the spread and rerun inconclusive results before attributing a slowdown
+to the change. The workflow warns about consistent slowdowns of at least 10%
+and groups inconclusive slowdowns of that size in one informational notice.
+Identical-code controls suppress both.
+
+Find the table in the Actions job summary or under `.var/performance/` locally.
+The `performance` artifact includes the summary and raw pyperf JSON for 14 days.
+See the [benchmark README](https://github.com/RDFLib/rdflib/blob/main/benchmarks/README.md)
+for the exact thresholds, input sizes and isolated reproduction command.
+
+#### Add a workload
+
+The suite covers in-memory stores and datasets in `benchmarks/workloads/stores.py`
+and serialization in `benchmarks/workloads/serializers.py`. Add a case to the
+appropriate module's `register(runner)` function. For a new area, create a module
+under `benchmarks/workloads/` with a `register(runner)` function. Add the module
+name without `.py` to `AREAS` in `benchmarks/__init__.py`. This tuple defines
+the execution order for local runs and CI. Keep benchmark names unique across
+areas so the runner can combine the results into one table.
+
+Use a unique, stable name such as `graph.subjects`. Build deterministic inputs
+without network access. Keep setup and correctness checks outside the timed
+call unless setup is the operation being measured. Consume lazy iterators fully.
+For example, a new module could measure reading all subjects for one predicate.
+
+```python
+from rdflib import Graph, Literal, URIRef
+
+from benchmarks.workloads import check_rows
+
+
+def register(runner):
+    graph = Graph()
+    predicate = URIRef("urn:p")
+    subjects = [URIRef(f"urn:s{i}") for i in range(1000)]
+    for subject in subjects:
+        graph.add((subject, predicate, Literal("value")))
+
+    def read_subjects():
+        return list(graph.subjects(predicate))
+
+    check_rows("graph.subjects", read_subjects(), subjects)
+    runner.bench_func("graph.subjects", read_subjects)
+```
+
+Use the same callable for validation and timing. Both revisions must support
+the operation. Adding an area starts another 12 or 16 processes across both
+revisions. Keep inputs small enough for the full comparison to fit its
+eight-minute budget. Document the input size and timed unit in `benchmarks/README.md`
+and add a result assertion in `test/test_benchmarks/test_workloads.py`.
+The registration test runs each callback once and rejects empty or duplicate
+names. Avoid assertions about elapsed time in unit tests.
+
+Run the tests and a single pass over the working checkout, including local edits.
+The last command exercises just the stores area. These single passes skip
+revision pairing and are useful for developing workloads.
+
+```sh
+uv run --locked --group benchmark pytest --earl-output-dir /tmp/rdflib-earl test/test_benchmarks
+uv run --locked --group benchmark python -m benchmarks.run --in-process
+uv run --locked --group benchmark python -m benchmarks.run --in-process --area stores
+```
+
 ### Required CI check
 
-The `Validate` workflow reports `CI passed` on pull requests and merge groups,
-including documentation-only changes. The job runs with `always()` and checks
-that each dependency produced the result expected for that event.
+The `Validate` workflow runs automatically on pull requests targeting `main`
+or `next` and on merge groups, including documentation-only changes. The
+`CI passed` job runs with `always()` and checks that each dependency produced
+the result expected for that event.
 
-* **Core validation** runs on pull requests targeting `main` and pushes to
-  `main`. It runs the standard Ubuntu tests and mypy on the minimum supported
+For other target branches, run `Validate` manually from the Actions tab when
+needed. Before requiring `CI passed` on another branch, add it to the
+`pull_request.branches` filter.
+
+* **Core validation** runs on pull requests targeting `main`.
+  It runs the standard Ubuntu tests and mypy on the minimum supported
   Python version, plus lint, formatting, wheel smoke tests and CI helper tests.
 * **Full validation** runs on merge groups, manual dispatches and pull requests
-  targeting other branches. It runs the full platform and Python matrix,
+  targeting `next`. It runs the full platform and Python matrix,
   extra tasks and coverage aggregation.
 
 Pull requests and merge groups also require the Docker build. When adding a
 mandatory CI job, add it to `needs` and check its result in `CI passed`.
 
-The Docker build runs through a reusable workflow. On pushes and manual runs,
-`Validate` reports `Validation summary` and expects its Docker dependency to be
-skipped because the separate `Docker Images` workflow handles those builds and
-publishes images only from `main`. `Test Report` publishes diagnostics after
-validation. That workflow and external advisory checks such as Greptile are
-outside the required check.
+The README validation badge tracks the latest merge group. Pushes to `main`
+trigger `Docker Images` to build and publish images without repeating validation.
+Manual `Validate` runs report `Validation summary` and skip the Docker build.
+Run `Docker Images` separately for a manual build. It only publishes from
+`main`.
+
+`Test Report` publishes diagnostics after validation. That workflow and
+external advisory checks such as Greptile are outside the required check.
 
 Full validation requires complete, valid coverage data. Once the required
 checks pass, a separate job publishes the combined report to Coveralls.
@@ -382,28 +523,19 @@ If saving or publishing that report fails, the workflow warns and the
 validation result stands. Core runs skip coverage.
 
 For merge groups targeting `main`, the Coveralls upload reports `main` as
-the branch because the README badge tracks that branch. The report keeps
+the branch because the Coveralls badge tracks that branch. The report keeps
 the tested merge group SHA, which may differ from the final squash commit.
 Other uploads keep their original refs. To refresh coverage for the exact
 commit on `main`, run `Validate` manually on `main` from the Actions tab.
 
-Full runs request one GitHub-hosted macOS runner for all Python versions.
-The first step records `runner_started`. If that job fails or is cancelled
-without reporting the marker, an active workflow can retry once on Avrea.
-Both runners use tox's automatic parallelism. A failure after the marker is
-reported blocks the merge, as does a failed retry. A missing marker can
-also mean the runner stopped before it could send its outputs.
+GitHub Actions jobs run on Blacksmith. Full validation runs each supported
+Python version in a separate job on Ubuntu, Windows and macOS. Each matrix
+job uploads its own test reports and coverage data.
 
-After a recovery, the original attempt can still appear red. Check the
-`CI passed` log for the two results and the recovery notice. Coverage uses
-only the successful macOS job. A pending allocation has no result yet and
-cannot trigger a retry until GitHub concludes the job.
-
-Before queueing the rollout, confirm that the Avrea app can serve this
-repository and has available credit. Check the first merge group's SHA,
-coverage and required check. Runner labels live in `validate.yaml`.
-To roll back the fallback independently, revert the macOS changes while
-keeping the event selection and full validation requirement intact.
+Core and matrix jobs run the JSON-LD conformance tests, examples and
+doctests with local test data. Tests against public SPARQL endpoints
+require an explicit `--public-endpoints` flag and stay skipped in CI.
+Only Linux validation jobs with Docker run the Testcontainers tests.
 
 Keep the pull request trigger free of path filters so GitHub can report the
 check for every change. GitHub can still defer or skip a workflow for reasons
@@ -418,8 +550,8 @@ on `main`. Before disabling it, restore full PR validation and require fresh
 results for open PRs so that a core run alone cannot authorise a merge.
 
 Editing a pull request's title, description, or base branch does not start a
-new `Validate` run. After changing the base branch, push a new commit to the
-pull request branch or close and reopen the pull request. Before merging,
+new `Validate` run. After changing the base branch to `main` or `next`, push a new
+commit or close and reopen the pull request. Before merging,
 confirm that the fresh run targets the new base branch and reports `CI passed`
 in the pull request's **Checks** tab.
 

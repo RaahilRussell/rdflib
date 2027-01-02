@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import unittest
+from configparser import ConfigParser
 from pathlib import Path
 from typing import Any
 
@@ -27,14 +28,12 @@ class CIGateTest(unittest.TestCase):
         expected_exit_code: int,
         *,
         base: str,
-        started: str = "",
         **results: str,
     ) -> None:
         result_variables = {
             expression: variable for variable, expression in self.check["env"].items()
         }
         env = {"GITHUB_EVENT_NAME": event, "GITHUB_BASE_REF": base}
-        env[result_variables["${{ needs.macos.outputs.runner_started }}"]] = started
         for job in self.gate["needs"]:
             expression = "${{ needs." + job + ".result }}"
             self.assertIn(expression, result_variables)
@@ -61,11 +60,20 @@ class CIGateTest(unittest.TestCase):
             completed.stdout + completed.stderr,
         )
 
-    def test_pull_request_triggers_exclude_edits(self) -> None:
-        # PyYAML reads the unquoted "on" key as True.
+    def test_validation_triggers(self) -> None:
         workflow: dict[Any, Any] = load_workflow(WORKFLOW)
         self.assertCountEqual(
-            (workflow.get("on") or workflow[True])["pull_request"]["types"],
+            workflow.get("on") or workflow[True],
+            ["pull_request", "merge_group", "workflow_dispatch"],
+        )
+
+    def test_pull_request_targets_and_activity_types(self) -> None:
+        # PyYAML reads the unquoted "on" key as True.
+        workflow: dict[Any, Any] = load_workflow(WORKFLOW)
+        trigger = (workflow.get("on") or workflow[True])["pull_request"]
+        self.assertCountEqual(trigger.get("branches", []), ["main", "next"])
+        self.assertCountEqual(
+            trigger["types"],
             ["opened", "synchronize", "reopened"],
         )
 
@@ -94,11 +102,66 @@ class CIGateTest(unittest.TestCase):
         minimum = min(versions, key=lambda v: tuple(map(int, v.split("."))))
         self.assertEqual(core["python-version"], minimum)
 
+    def test_static_checks_run_once_alongside_runtime_validation(self) -> None:
+        jobs = load_workflow(WORKFLOW)["jobs"]
+        static = jobs["static"]
+        self.assertNotIn("strategy", static)
+        self.assertNotIn("needs", static)
+        self.assertIn("static", self.gate["needs"])
+        for job in ("core", "validate"):
+            self.assertNotIn("needs", jobs[job])
+            step = next(
+                s for s in jobs[job]["steps"] if s.get("name") == "Run validation"
+            )
+            self.assertEqual(step["env"]["TOX_MYPY_COMMAND"], "")
+
+    def test_validation_does_not_persist_dependency_caches(self) -> None:
+        workflow = load_workflow(WORKFLOW)
+        for variable in ("XDG_CACHE_HOME", "PIP_CACHE_DIR"):
+            with self.subTest(variable=variable):
+                self.assertNotIn(variable, workflow.get("env", {}))
+        for name, job in workflow["jobs"].items():
+            for step in job.get("steps", []):
+                action = step.get("uses", "").partition("@")[0]
+                with self.subTest(job=name, action=action):
+                    self.assertNotEqual(action.split("/")[:2], ["actions", "cache"])
+                    if action == "astral-sh/setup-uv":
+                        self.assertIs(step.get("with", {}).get("enable-cache"), False)
+
+    def test_validation_runs_in_parallel_with_containers_only_on_linux(self) -> None:
+        jobs = load_workflow(WORKFLOW)["jobs"]
+        self.assertEqual(jobs["coverage"]["needs"], ["validate"])
+        for job in ("core", "validate"):
+            step = next(
+                s for s in jobs[job]["steps"] if s.get("name") == "Run validation"
+            )
+            args = step["env"]["TOX_PYTEST_EXTRA_ARGS"]
+            self.assertIn("-n auto --dist=loadgroup", args)
+            self.assertIn("matrix.os != 'ubuntu-latest'", args)
+            self.assertIn("matrix.TOXENV_SUFFIX == '-docs'", args)
+            self.assertIn("""&& '-m "not testcontainer"' || ''""", args)
+
+    def test_extensive_jobs_refresh_apt_before_installing_dependencies(self) -> None:
+        job = load_workflow(WORKFLOW)["jobs"]["validate"]
+        rows = expand_matrix(job["strategy"]["matrix"])
+        self.assertCountEqual(
+            [(row["os"], row["suffix"]) for row in rows if row.get("extensive-tests")],
+            [("ubuntu-latest", "-extensive"), ("ubuntu-latest", "-extensive-min")],
+        )
+        # Preparation installs XML headers, then gha:validate installs libdb-dev.
+        steps = job["steps"]
+        commands = [step.get("run") for step in steps]
+        self.assertIn("sudo apt-get update", commands)
+        update = commands.index("sudo apt-get update")
+        self.assertEqual(steps[update]["if"], "${{ matrix.extensive-tests }}")
+        names = [step.get("name") for step in steps]
+        self.assertLess(update, names.index("Run preparation"))
+        self.assertLess(update, names.index("Run validation"))
+
     def test_gate_requires_exactly_the_jobs_for_each_event(self) -> None:
         for event, base, core, docker in (
             ("pull_request", "main", True, True),
             ("pull_request", "next", False, True),
-            ("push", "", True, False),
             ("merge_group", "main", False, True),
             ("workflow_dispatch", "", False, False),
             ("other", "", False, False),
@@ -106,8 +169,7 @@ class CIGateTest(unittest.TestCase):
             expected = {
                 "core": "success" if core else "skipped",
                 "validate": "skipped" if core else "success",
-                "macos": "skipped" if core else "success",
-                "avrea": "skipped",
+                "static": "success",
                 "extra-tasks": "success",
                 "coverage": "skipped" if core else "success",
                 "docker-build": "success" if docker else "skipped",
@@ -115,7 +177,13 @@ class CIGateTest(unittest.TestCase):
             with self.subTest(event=event, base=base):
                 self.assert_gate_result(event, 0, base=base, **expected)
             for job, wanted in expected.items():
-                for result in ("success", "failure", "cancelled", "skipped"):
+                for result in (
+                    "success",
+                    "failure",
+                    "cancelled",
+                    "abandoned",
+                    "skipped",
+                ):
                     if result != wanted:
                         with self.subTest(
                             event=event, base=base, job=job, result=result
@@ -153,40 +221,17 @@ class CIGateTest(unittest.TestCase):
                 )
                 self.assertEqual(result.stdout.strip(), expected)
 
-    def test_recovery_does_not_hide_started_jobs_or_other_failures(self) -> None:
-        for result in ("failure", "cancelled"):
-            recovered = {"core": "skipped", "macos": result, "avrea": "success"}
-            with self.subTest(result=result):
-                self.assert_gate_result("merge_group", 0, base="main", **recovered)
-                self.assert_gate_result(
-                    "merge_group", 1, base="main", started="true", **recovered
-                )
-                for job in (
-                    "validate",
-                    "coverage",
-                    "docker-build",
-                    "extra-tasks",
-                    "avrea",
-                ):
-                    self.assert_gate_result(
-                        "merge_group", 1, base="main", **{**recovered, job: "failure"}
-                    )
-                self.assert_gate_result(
-                    "pull_request",
-                    1,
-                    base="main",
-                    **{
-                        **recovered,
-                        "core": "success",
-                        "validate": "skipped",
-                        "coverage": "skipped",
-                    },
-                )
-        self.assert_gate_result(
-            "merge_group",
-            1,
-            base="main",
-            core="skipped",
-            macos="skipped",
-            avrea="success",
-        )
+
+class ToxInstallTest(unittest.TestCase):
+    def test_uv_installs_project_except_in_minimum_dependency_job(self) -> None:
+        config = ConfigParser(interpolation=None)
+        config.read(Path(__file__).resolve().parents[1] / "tox.ini", encoding="utf-8")
+        shared = config["testenv"]
+        self.assertIn("uv sync --active", shared["commands_pre"])
+        self.assertNotIn("--no-install-project", shared["commands_pre"])
+        self.assertTrue(shared.getboolean("skip_install", fallback=False))
+        self.assertNotIn("setuptools", shared.get("deps", ""))
+
+        minimum = config["testenv:py311-extensive-min"]
+        self.assertFalse(minimum.getboolean("skip_install", fallback=True))
+        self.assertIn("PIP_CONSTRAINT", minimum["setenv"])
