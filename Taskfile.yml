@@ -241,12 +241,6 @@ tasks:
         vars:
           COVERAGE_FILE: ".coverage.{{.OS}}-{{.TOX_PYTHON_VERSION}}{{.MATRIX_SUFFIX}}"
 
-  gha:lint:
-    desc: GitHub Actions lint workflow
-    cmds:
-    - "{{.UV}} sync --locked --only-group lint --no-install-project"
-    - task: lint
-
   cmd:rdfpipe:
     desc: Run rdfpipe
     cmds:

@@ -49,7 +49,6 @@ jobs:
             TOXENV_SUFFIX: "-min"
           - python-version: "3.14"
             os: ubuntu-latest
-            TOX_EXTRA_COMMAND: "ruff format --check --diff ./rdflib"
             suffix: "-lxml"
             TOXENV_SUFFIX: "-lxml"
           - python-version: "3.11"
@@ -106,7 +105,8 @@ jobs:
             -n auto --dist=loadgroup
             ${{ (matrix.os != 'ubuntu-latest' || matrix.TOXENV_SUFFIX == '-docs')
                 && '-m "not testcontainer"' || '' }}
-          TOX_EXTRA_COMMAND: ${{ matrix.TOX_EXTRA_COMMAND }}
+          # Static validation runs mypy once. Keep the tox default for local runs.
+          TOX_MYPY_COMMAND: ""
       - name: Upload coverage data
         if: ${{ steps.coverage.outputs.enabled == 'true' }}
         uses: actions/upload-artifact@v7
@@ -117,11 +117,6 @@ jobs:
           if-no-files-found: error
           # Cover GitHub's 30-day workflow rerun window plus a one-day buffer.
           retention-days: 31
-      - uses: actions/upload-artifact@v7
-        if: ${{ (success() || failure()) }}
-        with:
-          name: ${{ matrix.python-version }}-${{ matrix.os }}${{matrix.suffix}}-mypy-junit-xml
-          path: test_reports/*-mypy-junit.xml
       - uses: actions/upload-artifact@v7
         if: ${{ (success() || failure()) }}
         with:
@@ -137,43 +132,56 @@ jobs:
       matrix:
         # Supply the standard defaults for the shared validation steps.
         include:
-          - python-version: "3.11"
+          - python-version: &core-python "3.11"
             os: ubuntu-latest
             suffix: ""
             extensive-tests: false
             PREPARATION: ""
             TOXENV_SUFFIX: ""
-            TOX_EXTRA_COMMAND: ""
     steps: *validation-steps
+
+  static:
+    name: Static validation
+    permissions:
+      contents: read
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Install locked dependencies for the configured mypy target
+        id: install
+        run: |
+          target=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["mypy"]["python_version"])')
+          uv sync --locked --python "$target" --extra rdf4j --extra graphdb --extra jelly --extra orjson
+      - name: Run Ruff lint
+        run: .venv/bin/ruff check .
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: .venv/bin/ruff format --check --diff .
+      - name: Run mypy
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: .venv/bin/python -m mypy --show-error-context --show-error-codes --junit-xml=test_reports/static-mypy-junit.xml
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        with:
+          name: static-mypy-junit-xml
+          path: test_reports/static-mypy-junit.xml
+          if-no-files-found: error
 
   extra-tasks:
     permissions:
       contents: read
     runs-on: blacksmith-2vcpu-ubuntu-2604
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - task: "gha:lint"
-            python-version: "3.11"
     steps:
       - uses: actions/checkout@v7
-      - name: Set up Python ${{env.DEFAULT_PYTHON}}
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: *core-python
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: false
-      - name: Install Task
-        uses: go-task/setup-task@v2
-        with:
-          # An exact version skips setup-task's GitHub API lookup.
-          version: 3.54.0
-      - name: Run task
-        shell: bash
-        run: |
-          task ${{ matrix.task }}
       - name: Smoke-test the installed wheel
         shell: bash
         run: |
@@ -254,7 +262,7 @@ jobs:
   ci-passed:
     name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'CI passed' || 'Validation summary' }}
     if: ${{ always() }}
-    needs: [core, validate, extra-tasks, coverage, docker-build]
+    needs: [core, validate, static, extra-tasks, coverage, docker-build]
     permissions: {}
     runs-on: blacksmith-2vcpu-ubuntu-2604
     steps:
@@ -266,6 +274,7 @@ jobs:
         env:
           CORE_RESULT: ${{ needs.core.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
+          STATIC_RESULT: ${{ needs.static.result }}
           EXTRA_TASKS_RESULT: ${{ needs.extra-tasks.result }}
           COVERAGE_RESULT: ${{ needs.coverage.result }}
           DOCKER_BUILD_RESULT: ${{ needs.docker-build.result }}
@@ -284,10 +293,11 @@ jobs:
 
           echo "core: $CORE_RESULT (expected $expected_core)"
           echo "validate: $VALIDATE_RESULT, coverage: $COVERAGE_RESULT (expected $expected_full)"
+          echo "static: $STATIC_RESULT (expected success)"
           echo "extra-tasks: $EXTRA_TASKS_RESULT, docker-build: $DOCKER_BUILD_RESULT (expected $expected_docker)"
 
           if [[ "$CORE_RESULT" != "$expected_core" || "$VALIDATE_RESULT" != "$expected_full" ||
-                "$COVERAGE_RESULT" != "$expected_full" ||
+                "$COVERAGE_RESULT" != "$expected_full" || "$STATIC_RESULT" != success ||
                 "$EXTRA_TASKS_RESULT" != success || "$DOCKER_BUILD_RESULT" != "$expected_docker" ]]; then
             echo '::error::Unexpected CI job results.'
             exit 1

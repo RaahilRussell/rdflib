@@ -102,6 +102,19 @@ class CIGateTest(unittest.TestCase):
         minimum = min(versions, key=lambda v: tuple(map(int, v.split("."))))
         self.assertEqual(core["python-version"], minimum)
 
+    def test_static_checks_run_once_alongside_runtime_validation(self) -> None:
+        jobs = load_workflow(WORKFLOW)["jobs"]
+        static = jobs["static"]
+        self.assertNotIn("strategy", static)
+        self.assertNotIn("needs", static)
+        self.assertIn("static", self.gate["needs"])
+        for job in ("core", "validate"):
+            self.assertNotIn("needs", jobs[job])
+            step = next(
+                s for s in jobs[job]["steps"] if s.get("name") == "Run validation"
+            )
+            self.assertEqual(step["env"]["TOX_MYPY_COMMAND"], "")
+
     def test_validation_does_not_persist_dependency_caches(self) -> None:
         workflow = load_workflow(WORKFLOW)
         for variable in ("XDG_CACHE_HOME", "PIP_CACHE_DIR"):
@@ -156,6 +169,7 @@ class CIGateTest(unittest.TestCase):
             expected = {
                 "core": "success" if core else "skipped",
                 "validate": "skipped" if core else "success",
+                "static": "success",
                 "extra-tasks": "success",
                 "coverage": "skipped" if core else "success",
                 "docker-build": "success" if docker else "skipped",
